@@ -1,0 +1,237 @@
+# The tape applies, the trees build, and the three arms still differ exactly
+# where the checked-in baselines say they do.
+#
+#   build     check-tape, derive, `just build`; warms the cargo and uv caches
+#   suites    one job per arm: the same build, then `just suite <arm> <suite>`
+#   ratchet   gathers every arm's results/ and runs `just ratchet <suite>`
+#
+# Everything that builds or measures goes through a `just` recipe; this file
+# only arranges the jobs. A suite step is red when the recipe exits non-zero,
+# which is meant to say "the run broke", not "a test failed": which tests may
+# fail is the ratchet's business.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: tape, derive, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Check the tape
+        run: scripts/check-tape.sh
+
+      - name: Rust stable
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Pins
+        id: pins
+        run: echo "key=$(git ls-files --stage upstream | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+          enable-cache: true
+          cache-suffix: ${{ steps.pins.outputs.key }}
+          cache-dependency-glob: |
+            justfile
+            scripts/**
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Derive the build trees
+        run: scripts/derive.sh
+
+      # After derive.sh: it clones into build/<tree>, and the cache only
+      # brings back build/target, which derive.sh leaves alone.
+      - name: Cargo cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            build/target
+          key: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ steps.pins.outputs.key }}-${{ hashFiles('tape/**') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ steps.pins.outputs.key }}-
+            cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-
+
+      - name: Build
+        run: just build
+
+  suites:
+    name: ${{ matrix.arm }}
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        arm: [pristine, control, hegel]
+    env:
+      ARM: ${{ matrix.arm }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          persist-credentials: false
+
+      - name: Rust stable
+        id: rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          echo "version=$(rustc --version | cut -d' ' -f2)" >> "$GITHUB_OUTPUT"
+
+      - name: Pins
+        id: pins
+        run: echo "key=$(git ls-files --stage upstream | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+          enable-cache: true
+          save-cache: false
+          cache-suffix: ${{ steps.pins.outputs.key }}
+          cache-dependency-glob: |
+            justfile
+            scripts/**
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Derive the build trees
+        run: scripts/derive.sh
+
+      # Read-only here: the build job is the one that saves.
+      - name: Cargo cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            build/target
+          key: cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ steps.pins.outputs.key }}-${{ hashFiles('tape/**') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-${{ steps.pins.outputs.key }}-
+            cargo-${{ runner.os }}-${{ steps.rust.outputs.version }}-
+
+      - name: Build
+        id: build
+        run: just build
+
+      # Each suite runs whether or not the one before it went red, and each
+      # has its own time limit, shorter than the job's, so that a hung suite
+      # fails its step and the results so far are still uploaded.
+      - name: Suite cover
+        timeout-minutes: 60
+        run: just suite "$ARM" cover
+
+      - name: Suite quality
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 75
+        run: just suite "$ARM" quality
+
+      # The tape's own tests; the pristine tree does not have them.
+      - name: Suite hegel
+        if: ${{ !cancelled() && steps.build.outcome == 'success' && matrix.arm != 'pristine' }}
+        timeout-minutes: 20
+        run: just suite "$ARM" hegel
+
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: results-${{ matrix.arm }}
+          path: results/
+          if-no-files-found: warn
+          overwrite: true
+
+  ratchet:
+    name: ratchet
+    needs: [build, suites]
+    # Also when an arm went red: the suites that did finish still get compared.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+          enable-cache: false
+
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: just
+
+      - name: Gather the arms' results
+        uses: actions/download-artifact@v8
+        with:
+          pattern: results-*
+          path: results
+          merge-multiple: true
+
+      - name: What arrived
+        run: |
+          mkdir -p results
+          find results -type f | sort | head -n 200
+
+      - name: Ratchet cover
+        run: just ratchet cover
+
+      - name: Ratchet quality
+        if: ${{ !cancelled() }}
+        run: just ratchet quality
+
+      - name: Ratchet hegel
+        if: ${{ !cancelled() }}
+        run: just ratchet hegel
+
+      - name: Upload results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: results
+          path: results/
+          if-no-files-found: warn
+          overwrite: true

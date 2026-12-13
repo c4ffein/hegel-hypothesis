@@ -1,0 +1,14 @@
+frontends/python/python/hegel/_native.pyi
+frontends/python/src/lib.rs
+frontends/python/src/strings.rs
+frontends/python/src/test_case.rs
+frontends/rust/src/ffi/sys/fns.rs
+libhegel/include/hegel.h
+libhegel/src/backend.rs
+libhegel/src/lib.rs
+libhegel/src/native/blob.rs
+libhegel/src/native/core/state.rs
+libhegel/src/native/data_source.rs
+libhegel/src/native/draws/mod.rs
+libhegel/src/native/draws/text.rs
+libhegel/tests/c_abi_generate.rs

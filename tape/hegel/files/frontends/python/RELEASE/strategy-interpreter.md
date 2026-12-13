@@ -1,0 +1,3 @@
+RELEASE_TYPE: patch
+
+This patch adds to `hegel._native`, for a frontend that drives libhegel through this binding rather than through `hegel.generators`, the pieces an experiment putting Hypothesis on libhegel needed: `TestCase.generate_integer_weighted` and a `forced` argument to `TestCase.generate_integer`, `StringGenerator.text_ranges`, `TestCase.choices_blob`, `TestCase.from_blob`, and `TestCase.generate`, which walks a `CompiledStrategy` (a strategy compiled by its frontend into a small tree of draws, collections, alternatives, mapped and filtered values and opaque leaves) against the test case in one call, recording the choices it made. Nothing changes for `hegel.generators`.

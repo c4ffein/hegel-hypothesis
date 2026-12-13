@@ -1,0 +1,59 @@
+# Once a week: would the tape still apply to each upstream's tip?
+#
+# Runs scripts/bump.sh <name> --dry-run, which changes nothing, and writes its
+# report to the job summary. A job goes red when the tape no longer applies
+# (or a new file of ours collides with one upstream has added), and that red
+# job is the whole notification: this workflow pushes nothing and opens no
+# issue or pull request, here or upstream.
+name: bump check
+
+on:
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bump-check
+  cancel-in-progress: true
+
+jobs:
+  dry-run:
+    name: ${{ matrix.upstream }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        upstream: [hypothesis, hegel]
+    env:
+      UPSTREAM: ${{ matrix.upstream }}
+    steps:
+      # Full history of the submodules: the report counts and lists the
+      # upstream commits between the pin and the tip.
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Dry-run bump
+        run: |
+          report="$RUNNER_TEMP/bump-$UPSTREAM.txt"
+          status=0
+          scripts/bump.sh "$UPSTREAM" --dry-run > "$report" || status=$?
+          cat "$report"
+          {
+            case "$status" in
+              0) echo "### $UPSTREAM: the tape still applies to upstream's tip" ;;
+              1) echo "### $UPSTREAM: the tape no longer applies to upstream's tip" ;;
+              *) echo "### $UPSTREAM: scripts/bump.sh could not run (exit $status); see the log" ;;
+            esac
+            echo
+            echo '```text'
+            cat "$report"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"

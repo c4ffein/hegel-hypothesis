@@ -1,0 +1,58 @@
+diff --git a/libhegel/src/native/core/state.rs b/libhegel/src/native/core/state.rs
+index f18fc9a7..a8597e52 100644
+--- a/libhegel/src/native/core/state.rs
++++ b/libhegel/src/native/core/state.rs
+@@ -1082,23 +1082,6 @@ fn biguint_sample_in_range(
+         }
+     }
+ 
+-    // Diffuse category: powers of two spanning the range magnitude.
+-    let mut diffuse: Vec<BigInt> = Vec::new();
+-    {
+-        let mut push_diffuse = |v: BigInt| {
+-            if &v >= min && &v <= max {
+-                diffuse.push(v);
+-            }
+-        };
+-        for k in 1..=bits.min(128) {
+-            let p2 = BigInt::from(BigUint::from(1u32) << (k as usize));
+-            push_diffuse(-p2.clone());
+-            push_diffuse(p2);
+-        }
+-    }
+-    diffuse.sort();
+-    diffuse.dedup();
+-
+     // One shared draw selects the category by cumulative weight; an empty
+     // category is skipped so its mass flows to the next (finally the middle). A
+     // range beyond `i128` always has non-empty endpoints.
+@@ -1123,8 +1106,27 @@ fn biguint_sample_in_range(
+         }
+     }
+     acc += params.diffuse_probability;
+-    if u < acc && !diffuse.is_empty() {
+-        return Ok(diffuse[rng.random_range(0..diffuse.len())].clone());
++    if u < acc {
++        // Diffuse category (built only when selected): powers of two spanning
++        // the range magnitude.
++        let mut diffuse: Vec<BigInt> = Vec::new();
++        {
++            let mut push_diffuse = |v: BigInt| {
++                if &v >= min && &v <= max {
++                    diffuse.push(v);
++                }
++            };
++            for k in 1..=bits.min(128) {
++                let p2 = BigInt::from(BigUint::from(1u32) << (k as usize));
++                push_diffuse(-p2.clone());
++                push_diffuse(p2);
++            }
++        }
++        diffuse.sort();
++        diffuse.dedup();
++        if !diffuse.is_empty() {
++            return Ok(diffuse[rng.random_range(0..diffuse.len())].clone());
++        }
+     }
+ 
+     let below: BigUint = (center - min).magnitude();

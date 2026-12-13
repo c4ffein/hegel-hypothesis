@@ -1,0 +1,185 @@
+diff --git a/hypothesis/pyproject.toml b/hypothesis/pyproject.toml
+index 117f38fe8e9a5aa361cdc528fba208210d904b1c..95bf429f8cff0474249f01fad4b6a849c0c11f32 100644
+--- a/hypothesis/pyproject.toml
++++ b/hypothesis/pyproject.toml
+@@ -116,6 +116,9 @@ pytest = ["pytest>=4.6"]
+ dpcontracts = ["dpcontracts>=0.4"]
+ redis = ["redis>=3.0.0"]
+ crosshair = ["hypothesis-crosshair>=0.0.31", "crosshair-tool>=0.0.112"]
++# EXPERIMENT: needs a hegeltest whose hegel._native carries the Hypothesis
++# bridge entry points, which no release has yet (0.4.2 is the latest).
++hegel = ["hegeltest>0.4.2"]
+ # zoneinfo is an odd one: every dependency is platform-conditional.
+ zoneinfo = ["tzdata>=2026.5; sys_platform == 'win32' or sys_platform == 'emscripten'"]
+ # We only support Django versions with upstream support - see
+diff --git a/hypothesis/src/hypothesis/core.py b/hypothesis/src/hypothesis/core.py
+index eb467926607226adf86f734589bccf919b86f9cf..1e1f42bb53bad76f4a4e284947e775ca37097fa0 100644
+--- a/hypothesis/src/hypothesis/core.py
++++ b/hypothesis/src/hypothesis/core.py
+@@ -1448,7 +1448,17 @@ class StateForActualGivenExecution:
+             else:
+                 database_key = None
+ 
+-        runner = ConjectureRunner(
++        runner_cls: Any = ConjectureRunner
++        if (
++            os.environ.get("HYPOTHESIS_ENGINE") == "hegel"
++            and self.settings.backend == "hypothesis"
++        ):
++            # EXPERIMENT: libhegel owns the run loop; see hegel_runner.py.
++            # Imported here so nothing of it loads without the flag.
++            from hypothesis.internal.conjecture.hegel_runner import HegelRunner
++
++            runner_cls = HegelRunner
++        runner = runner_cls(
+             self._execute_once_for_engine,
+             settings=self.settings,
+             random=self.random,
+diff --git a/hypothesis/src/hypothesis/internal/conjecture/data.py b/hypothesis/src/hypothesis/internal/conjecture/data.py
+index dbb6a218f1366712dd2532284ae1656b495a0bcf..e24597d195770f3c420be66385f8fbbd8eee19e9 100644
+--- a/hypothesis/src/hypothesis/internal/conjecture/data.py
++++ b/hypothesis/src/hypothesis/internal/conjecture/data.py
+@@ -10,6 +10,7 @@
+ 
+ import datetime
+ import math
++import sys
+ import time
+ import types
+ import weakref
+@@ -118,6 +119,29 @@ UNIQUE_COLLECTION_LABEL = calc_label_from_name(
+ )
+ MAX_DEPTH = 100
+ 
++_NOT_BATCHED = object()
++_PERMISSIVE_CONSTRAINTS: dict[str, Any] = {
++    "integer": {
++        "min_value": None,
++        "max_value": None,
++        "weights": None,
++        "shrink_towards": 0,
++    },
++    "float": {
++        "min_value": -math.inf,
++        "max_value": math.inf,
++        "allow_nan": True,
++        "smallest_nonzero_magnitude": SMALLEST_SUBNORMAL,
++    },
++    "string": {
++        "intervals": IntervalSet(((0, sys.maxunicode),)),
++        "min_size": 0,
++        "max_size": COLLECTION_DEFAULT_MAX_SIZE,
++    },
++    "bytes": {"min_size": 0, "max_size": COLLECTION_DEFAULT_MAX_SIZE},
++    "boolean": {"p": 0.5},
++}
++
+ threadlocal = ThreadLocal(global_test_counter=int)
+ 
+ 
+@@ -912,6 +936,10 @@ class ConjectureData:
+         elif forced is None:
+             value = getattr(self.provider, f"draw_{choice_type}")(**constraints)
+         else:
++            if observe and (draw_forced := getattr(self.provider, "draw_forced", None)):
++                # EXPERIMENT (libhegel): a provider that keeps its own choice
++                # sequence has to see the draws Hypothesis forces too
++                draw_forced(choice_type, constraints, forced)
+             value = forced
+ 
+         # nan values generated via int_to_float break list membership:
+@@ -1251,6 +1279,36 @@ class ConjectureData:
+         self.index += 1
+         return choice
+ 
++    def _hegel_record_many(self, drawn: list[tuple[ChoiceTypeT, ChoiceT]]) -> None:
++        """EXPERIMENT: append the choices a native generator made, in order,
++        as nodes with maximally permissive constraints (their values are
++        libhegel's, which owns replay and shrinking on that path)."""
++        nodes = []
++        for choice_type, value in drawn:
++            if choice_type == "float" and math.isnan(value):
++                value = int_to_float(float_to_int(value))
++            nodes.append(
++                ChoiceNode(
++                    type=choice_type,
++                    value=value,
++                    constraints=_PERMISSIVE_CONSTRAINTS[choice_type],
++                    was_forced=False,
++                    index=len(self._nodes) + len(nodes),
++                )
++            )
++        self._nodes.extend(nodes)
++        self.length += sum(choice_size(n.value) for n in nodes)
++        if self.length > self.max_length or (
++            self.max_choices is not None and len(self._nodes) > self.max_choices
++        ):
++            self.mark_overrun()
++
++    def _hegel_replace_nodes(self, nodes: Sequence[ChoiceNode]) -> None:
++        """EXPERIMENT: take a native engine's own record of the case as this
++        data's nodes (it includes the draws Python never saw)."""
++        self._nodes = list(nodes)
++        self._nodes_tuple = tuple(nodes)
++
+     def as_result(self) -> ConjectureResult | _Overrun:
+         """Convert the result of running this test into
+         either an Overrun object or a ConjectureResult."""
+@@ -1323,6 +1381,19 @@ class ConjectureData:
+             label = unwrapped.label
+             assert isinstance(label, int)
+ 
++        # EXPERIMENT: a provider that generates whole strategies natively
++        # (hegel_runner.HegelCaseProvider) takes the draw here; it records
++        # the choices it made through _hegel_record_many.
++        draw_strategy = getattr(self.provider, "draw_strategy", None)
++        if draw_strategy is not None and self.prefix is None:
++            batched = draw_strategy(unwrapped, self)
++            if batched is not _NOT_BATCHED:
++                if at_top_level:
++                    assert start_time is not None
++                    key = observe_as or f"generate:unlabeled_{len(self.draw_times)}"
++                    self.draw_times[key] = time.perf_counter() - start_time
++                return batched
++
+         # If the next prefix element is a ValueHole, we are the strategy being
+         # asked to re-encode its value: replace the hole with our inversion of
+         # it, and let do_draw consume those choices (under our own constraints)
+diff --git a/hypothesis/src/hypothesis/internal/conjecture/providers.py b/hypothesis/src/hypothesis/internal/conjecture/providers.py
+index 1c4a18607c45c29e5d30481dc116bad03165d815..7cf26b77f878787606be98647a9c6c8c96f12607 100644
+--- a/hypothesis/src/hypothesis/internal/conjecture/providers.py
++++ b/hypothesis/src/hypothesis/internal/conjecture/providers.py
+@@ -130,6 +130,8 @@ INTEGERS_DISTRIBUTION = PiecewiseDistribution(
+ AVAILABLE_PROVIDERS: dict[str, str | type["PrimitiveProvider"]] = {
+     "hypothesis": "hypothesis.internal.conjecture.providers.HypothesisProvider",
+     "hypothesis-urandom": "hypothesis.internal.conjecture.providers.URandomProvider",
++    # EXPERIMENT: libhegel (Hegel's native Rust engine) driving generation.
++    "hegel": "hypothesis.internal.conjecture.hegel_provider.HegelProvider",
+ }
+ # cache the choice_permitted constants for a particular set of constraints.
+ CacheKeyT: TypeAlias = tuple[ChoiceTypeT, tuple[Any, ...]]
+diff --git a/hypothesis/tests/quality/test_discovery_ability.py b/hypothesis/tests/quality/test_discovery_ability.py
+index 2232bda80f7e91db34d581805d405331ed6552a8..21ca557ac6b63e2306ee1387210132b0257d007f 100644
+--- a/hypothesis/tests/quality/test_discovery_ability.py
++++ b/hypothesis/tests/quality/test_discovery_ability.py
+@@ -27,6 +27,10 @@ from hypothesis.control import BuildContext
+ from hypothesis.errors import UnsatisfiedAssumption
+ from hypothesis.internal import reflection
+ from hypothesis.internal.conjecture.engine import ConjectureRunner
++from hypothesis.internal.conjecture.hegel_runner import (
++    HegelRunner,
++    hegel_engine_enabled,
++)
+ from hypothesis.strategies import (
+     binary,
+     booleans,
+@@ -82,7 +86,8 @@ def define_test(specifier, predicate, condition=None, p=0.5, suppress_health_che
+             # We choose the max_examples a bit larger than default so that we
+             # run at least 100 examples outside of the small example generation
+             # part of the generation phase.
+-            runner = ConjectureRunner(
++            runner_cls = HegelRunner if hegel_engine_enabled() else ConjectureRunner
++            runner = runner_cls(
+                 test_function,
+                 settings=Settings(
+                     max_examples=150,

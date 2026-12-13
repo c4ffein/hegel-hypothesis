@@ -1,0 +1,1010 @@
+diff --git a/frontends/python/python/hegel/_native.pyi b/frontends/python/python/hegel/_native.pyi
+index fc1282def954e48312f2bdd8a8acdd78b15c5d04..97e7c636922c9790b81ea1dbe91d8235616faf23 100644
+--- a/frontends/python/python/hegel/_native.pyi
++++ b/frontends/python/python/hegel/_native.pyi
+@@ -1,7 +1,8 @@
+ """Type stubs for the ``hegel._native`` extension module (pyo3 bindings
+ over libhegel). Keep in sync with ``src/*.rs``."""
+ 
+-from collections.abc import Sequence
++from collections.abc import Callable, Sequence
++from typing import Any
+ 
+ # -- exceptions ---------------------------------------------------------------
+ 
+@@ -110,6 +111,10 @@ class StringGenerator:
+         exclude_characters: str | None,
+     ) -> StringGenerator: ...
+     @staticmethod
++    def text_ranges(
++        min_size: int, max_size: int, ranges: Sequence[tuple[int, int]]
++    ) -> StringGenerator: ...
++    @staticmethod
+     def regex(
+         pattern: str, fullmatch: bool, alphabet: StringGenerator | None
+     ) -> StringGenerator: ...
+@@ -178,14 +183,44 @@ class RunResult:
+     def failure_count(self) -> int: ...
+     def failure(self, index: int) -> tuple[str, str | None, str | None]: ...
+ 
++class CompiledStrategy:
++    def __init__(
++        self,
++        desc: tuple,
++        one_from_many: int,
++        filtered: int,
++        mapped: int,
++        retry_exception: type[BaseException],
++    ) -> None: ...
++
+ class TestCase:
++    @staticmethod
++    def from_blob(settings: Settings, blob: str) -> TestCase: ...
+     def clone(self) -> TestCase: ...
+     def block(self, indent: int) -> TestCase: ...
+     def set_worker(self, worker_index: int) -> None: ...
+     def should_capture(self) -> bool: ...
+     def mark_complete(self, status: int, origin: str | None) -> None: ...
+     def generate_boolean(self, p: float, forced: bool | None = None) -> bool: ...
+-    def generate_integer(self, min_value: int, max_value: int) -> int: ...
++    def generate_integer(
++        self, min_value: int, max_value: int, forced: int | None = None
++    ) -> int: ...
++    def generate_integer_weighted(
++        self,
++        min_value: int,
++        max_value: int,
++        keys: Sequence[int],
++        weights: Sequence[float],
++        shrink_towards: int,
++    ) -> int: ...
++    def choices_blob(self) -> str: ...
++    def generate(
++        self,
++        compiled: CompiledStrategy,
++        draw: Callable[[Any], Any],
++        record: Callable[[list[tuple[str, Any]]], None],
++        invalid: Callable[[str], None],
++    ) -> Any: ...
+     def generate_float(
+         self,
+         width: int,
+diff --git a/frontends/python/src/lib.rs b/frontends/python/src/lib.rs
+index ae6aaf48871cf85051a888e911be906f4ed6f942..ae6fe16dca44d695557eaa62e94866b6f3525e77 100644
+--- a/frontends/python/src/lib.rs
++++ b/frontends/python/src/lib.rs
+@@ -16,12 +16,14 @@ use std::ffi::{c_char, c_void};
+ use std::sync::{Arc, Mutex};
+ 
+ mod grammar;
++mod interpret;
+ mod printer;
+ mod settings;
+ mod strings;
+ mod test_case;
+ 
+ pub(crate) use grammar::{Grammar, GrammarBuilder, GrammarDraw};
++pub(crate) use interpret::CompiledStrategy;
+ pub(crate) use printer::Printer;
+ pub(crate) use settings::Settings;
+ pub(crate) use strings::StringGenerator;
+@@ -301,6 +303,7 @@ fn _native(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+     m.add_class::<Pool>()?;
+     m.add_class::<StateMachine>()?;
+     m.add_class::<StringGenerator>()?;
++    m.add_class::<CompiledStrategy>()?;
+     m.add_class::<Printer>()?;
+     m.add_class::<GrammarBuilder>()?;
+     m.add_class::<Grammar>()?;
+diff --git a/frontends/python/src/strings.rs b/frontends/python/src/strings.rs
+index 44a770788354be456ca16cb3f0a87fe11d720954..ee4b755ad56c1665b0540f23046838bb3b21b231 100644
+--- a/frontends/python/src/strings.rs
++++ b/frontends/python/src/strings.rs
+@@ -65,6 +65,27 @@ impl StringGenerator {
+         Ok(StringGenerator { raw: SendPtr(raw) })
+     }
+ 
++    /// Strings of length `[min_size, max_size]` over an alphabet given as
++    /// sorted, disjoint, inclusive codepoint ranges.
++    #[staticmethod]
++    fn text_ranges(min_size: u64, max_size: u64, ranges: Vec<(u32, u32)>) -> PyResult<Self> {
++        let flat: Vec<u32> = ranges.iter().flat_map(|&(lo, hi)| [lo, hi]).collect();
++        let mut raw: *mut c::HegelStringGenerator = ptr::null_mut();
++        with_ctx(|ctx| {
++            check(unsafe {
++                c::hegel_string_generator_text_ranges(
++                    ctx,
++                    min_size,
++                    max_size,
++                    flat.as_ptr(),
++                    ranges.len(),
++                    &mut raw,
++                )
++            })
++        })?;
++        Ok(StringGenerator { raw: SendPtr(raw) })
++    }
++
+     #[staticmethod]
+     #[pyo3(signature = (pattern, fullmatch, alphabet))]
+     fn regex(pattern: &str, fullmatch: bool, alphabet: Option<&StringGenerator>) -> PyResult<Self> {
+diff --git a/frontends/python/src/test_case.rs b/frontends/python/src/test_case.rs
+index 92c768b7ef01b70d1a50fd726cb3bea937c3ef6c..0ed584236685136881f83ef8236ed3b27eba9378 100644
+--- a/frontends/python/src/test_case.rs
++++ b/frontends/python/src/test_case.rs
+@@ -1,8 +1,9 @@
++use crate::interpret::{Callbacks, CompiledStrategy, choices_blob, generate, integer_weighted};
+ use crate::printer::{Printer, with_options};
+ use crate::{
+-    InternalError, OutputBuffer, SendPtr, Settings, StringGenerator, big_from_le, big_to_le, check,
+-    hstr, hstr_bytes, max_size_arg, opt_string_from, output_trampoline, output_user_data,
+-    string_from, with_ctx,
++    InternalError, InvalidArgument, OutputBuffer, SendPtr, Settings, StringGenerator, big_from_le,
++    big_to_le, check, hstr, hstr_bytes, max_size_arg, opt_string_from, output_trampoline,
++    output_user_data, string_from, with_ctx,
+ };
+ use hegel_c as c;
+ use hegel_c::hegel_result_t as Rc;
+@@ -342,8 +343,52 @@ impl TestCase {
+         Ok(out)
+     }
+ 
+-    /// Draw an integer in `[min_value, max_value]`, of any magnitude.
+-    fn generate_integer(&self, min_value: BigInt, max_value: BigInt) -> PyResult<BigInt> {
++    /// A test case replaying `blob` outside any run, for a frontend that
++    /// replays recorded cases itself: drive it with the usual draws, then
++    /// `mark_complete`.
++    #[staticmethod]
++    fn from_blob(settings: &Settings, blob: &str) -> PyResult<TestCase> {
++        let mut raw: *mut c::HegelTestCase = ptr::null_mut();
++        with_ctx(|ctx| {
++            check(unsafe {
++                c::hegel_test_case_from_blob(
++                    ctx,
++                    settings.raw(),
++                    hstr(blob),
++                    None,
++                    ptr::null_mut(),
++                    &mut raw,
++                )
++            })
++        })?;
++        Ok(TestCase { raw: SendPtr(raw) })
++    }
++
++    /// Draw an integer in `[min_value, max_value]`, of any magnitude. A
++    /// `forced` value (within int64) is recorded as a forced choice instead
++    /// of drawn.
++    #[pyo3(signature = (min_value, max_value, forced=None))]
++    fn generate_integer(
++        &self,
++        min_value: BigInt,
++        max_value: BigInt,
++        forced: Option<BigInt>,
++    ) -> PyResult<BigInt> {
++        if let Some(forced) = forced {
++            let (Ok(lo), Ok(hi), Ok(f)) = (
++                i64::try_from(&min_value),
++                i64::try_from(&max_value),
++                i64::try_from(&forced),
++            ) else {
++                return Err(InvalidArgument::new_err(
++                    "a forced integer draw must fit int64",
++                ));
++            };
++            with_ctx(|ctx| {
++                check(unsafe { c::hegel_generate_integer_forced(ctx, self.tc(), lo, hi, f) })
++            })?;
++            return Ok(forced);
++        }
+         if let (Ok(lo), Ok(hi)) = (i64::try_from(&min_value), i64::try_from(&max_value)) {
+             let mut out = 0i64;
+             with_ctx(|ctx| {
+@@ -378,6 +423,64 @@ impl TestCase {
+         Ok(big_from_le(&out[..out_len]))
+     }
+ 
++    /// Draw an integer in `[min_value, max_value]` taking `keys[i]` with
++    /// probability `weights[i]` and otherwise the ordinary distribution,
++    /// shrinking toward `shrink_towards`. One plain integer choice: the
++    /// weights steer generation only. Weights apply within int64 bounds.
++    #[pyo3(signature = (min_value, max_value, keys, weights, shrink_towards))]
++    fn generate_integer_weighted(
++        &self,
++        min_value: BigInt,
++        max_value: BigInt,
++        keys: Vec<i64>,
++        weights: Vec<f64>,
++        shrink_towards: BigInt,
++    ) -> PyResult<BigInt> {
++        if keys.len() != weights.len() {
++            return Err(InvalidArgument::new_err(
++                "keys and weights differ in length",
++            ));
++        }
++        integer_weighted(
++            self.tc(),
++            &min_value,
++            &max_value,
++            &shrink_towards,
++            &keys,
++            &weights,
++        )
++    }
++
++    /// The choices this case has recorded so far, as a reproduce blob.
++    fn choices_blob(&self) -> PyResult<String> {
++        choices_blob(self.tc())
++    }
++
++    /// Generate one value for `compiled` against this case in a single
++    /// call. `draw(strategy)` is the frontend's own draw for opaque leaves,
++    /// `record(pairs)` receives the `(kind, value)` choices made so far
++    /// before each such call and at the end, `invalid(reason)` must end the
++    /// case when a filter gives up.
++    fn generate<'py>(
++        &self,
++        py: Python<'py>,
++        compiled: &CompiledStrategy,
++        draw: Bound<'py, PyAny>,
++        record: Bound<'py, PyAny>,
++        invalid: Bound<'py, PyAny>,
++    ) -> PyResult<Bound<'py, PyAny>> {
++        generate(
++            py,
++            self,
++            compiled,
++            Callbacks {
++                draw,
++                record,
++                invalid,
++            },
++        )
++    }
++
+     fn generate_float(
+         &self,
+         width: u32,
+diff --git a/frontends/rust/src/ffi/sys/fns.rs b/frontends/rust/src/ffi/sys/fns.rs
+index d331335e702d9035b6875194aec5444edcff26fa..3ad807d1ea269df7bc7aac0ba623c31d85c433c0 100644
+--- a/frontends/rust/src/ffi/sys/fns.rs
++++ b/frontends/rust/src/ffi/sys/fns.rs
+@@ -28,6 +28,8 @@ macro_rules! for_each_hegel_fn {
+             fn hegel_generate_grammar(ctx: *mut HegelContext, tc: *mut HegelTestCase, grammar: *const HegelGrammar, max_size: u64, out_result: *mut hegel_owned_string_t) -> hegel_result_t;
+             fn hegel_generate_integer(ctx: *mut HegelContext, tc: *mut HegelTestCase, min_value: i64, max_value: i64, out_value: *mut i64) -> hegel_result_t;
+             fn hegel_generate_integer_big(ctx: *mut HegelContext, tc: *mut HegelTestCase, min_value: *const u8, min_value_len: usize, max_value: *const u8, max_value_len: usize, out_value: *mut u8, out_value_cap: usize, out_value_len: *mut usize) -> hegel_result_t;
++            fn hegel_generate_integer_forced(ctx: *mut HegelContext, tc: *mut HegelTestCase, min_value: i64, max_value: i64, forced: i64) -> hegel_result_t;
++            fn hegel_generate_integer_weighted(ctx: *mut HegelContext, tc: *mut HegelTestCase, min_value: i64, max_value: i64, shrink_towards: i64, keys: *const i64, weights: *const f64, len: usize, out_value: *mut i64) -> hegel_result_t;
+             fn hegel_generate_ipv4(ctx: *mut HegelContext, tc: *mut HegelTestCase, out_bytes: *mut u8) -> hegel_result_t;
+             fn hegel_generate_ipv6(ctx: *mut HegelContext, tc: *mut HegelTestCase, out_bytes: *mut u8) -> hegel_result_t;
+             fn hegel_generate_string(ctx: *mut HegelContext, tc: *mut HegelTestCase, generator: *const HegelStringGenerator, out_result: *mut hegel_owned_string_t) -> hegel_result_t;
+@@ -154,9 +156,11 @@ macro_rules! for_each_hegel_fn {
+             fn hegel_string_generator_free(ctx: *mut HegelContext, generator: *mut HegelStringGenerator) -> hegel_result_t;
+             fn hegel_string_generator_regex(ctx: *mut HegelContext, pattern: hegel_string_t, fullmatch: bool, alphabet: *const HegelStringGenerator, out_generator: *mut *mut HegelStringGenerator) -> hegel_result_t;
+             fn hegel_string_generator_text(ctx: *mut HegelContext, min_size: u64, max_size: u64, codec: *const hegel_string_t, min_codepoint: u32, max_codepoint: u32, categories: *const hegel_string_t, categories_len: usize, exclude_categories: *const hegel_string_t, exclude_categories_len: usize, include_characters: hegel_string_t, exclude_characters: hegel_string_t, out_generator: *mut *mut HegelStringGenerator) -> hegel_result_t;
++            fn hegel_string_generator_text_ranges(ctx: *mut HegelContext, min_size: u64, max_size: u64, ranges: *const u32, ranges_len: usize, out_generator: *mut *mut HegelStringGenerator) -> hegel_result_t;
+             fn hegel_string_generator_url(ctx: *mut HegelContext, out_generator: *mut *mut HegelStringGenerator) -> hegel_result_t;
+             fn hegel_target(ctx: *mut HegelContext, tc: *mut HegelTestCase, value: f64, label: hegel_string_t) -> hegel_result_t;
+             fn hegel_test_case_block(ctx: *mut HegelContext, tc: *const HegelTestCase, indent: u64, out_test_case: *mut *mut HegelTestCase) -> hegel_result_t;
++            fn hegel_test_case_choices(ctx: *mut HegelContext, tc: *mut HegelTestCase, out_result: *mut hegel_owned_string_t) -> hegel_result_t;
+             fn hegel_test_case_clone(ctx: *mut HegelContext, tc: *const HegelTestCase, out_test_case: *mut *mut HegelTestCase) -> hegel_result_t;
+             fn hegel_test_case_free(ctx: *mut HegelContext, tc: *mut HegelTestCase) -> hegel_result_t;
+             fn hegel_test_case_from_blob(ctx: *mut HegelContext, s: *const HegelSettings, blob: hegel_string_t, callback: hegel_output_callback_t, user_data: *mut c_void, out_test_case: *mut *mut HegelTestCase) -> hegel_result_t;
+diff --git a/libhegel/include/hegel.h b/libhegel/include/hegel.h
+index a1c9f6a95df8beee7c330aca6e008edcdff7dbc2..4e1e981ab16e21218e164d46192113a114b1eeb7 100644
+--- a/libhegel/include/hegel.h
++++ b/libhegel/include/hegel.h
+@@ -881,19 +881,6 @@ typedef struct {
+  */
+ typedef void (*hegel_output_callback_t)(void *user_data, const char *line, size_t len);
+ 
+-/*
+- An engine-allocated byte buffer returned by `hegel_generate_bytes`.
+-
+- The caller owns the buffer and must release it with
+- `hegel_generate_bytes_result_free` (freeing through any other allocator
+- is undefined behaviour). `data` is never NULL after a successful draw,
+- even for `len == 0`.
+- */
+-typedef struct {
+-    uint8_t *data;
+-    size_t len;
+-} hegel_generate_bytes_result_t;
+-
+ /*
+  An owned UTF-8 string allocated by libhegel. Only strings explicitly
+  returned with ownership may be released with `hegel_owned_string_free`.
+@@ -908,6 +895,19 @@ typedef struct {
+  */
+ typedef hegel_string_t hegel_owned_string_t;
+ 
++/*
++ An engine-allocated byte buffer returned by `hegel_generate_bytes`.
++
++ The caller owns the buffer and must release it with
++ `hegel_generate_bytes_result_free` (freeing through any other allocator
++ is undefined behaviour). `data` is never NULL after a successful draw,
++ even for `len == 0`.
++ */
++typedef struct {
++    uint8_t *data;
++    size_t len;
++} hegel_generate_bytes_result_t;
++
+ /*
+  A drawn proleptic Gregorian calendar date: `year` in
+  `[-999999, 999999]` (bounded by the range passed to
+@@ -2507,6 +2507,66 @@ hegel_result_t hegel_generate_integer(hegel_context_t *ctx,
+                                       int64_t max_value,
+                                       int64_t *out_value);
+ 
++/*
++ Parameters:
++ `out_result`: Receives a libhegel-allocated `{char *data; size_t len;}`
++   holding the base64 reproduce blob of the choices this test case has
++   recorded so far, exactly as `hegel_failure_reproduction_blob` would
++   encode them. Release with `hegel_owned_string_free`.
++
++ Returns `HEGEL_OK`.
++
++ A frontend that generates whole values natively uses this to learn,
++ after the fact, which choices a case made, for its own bookkeeping and
++ for replaying the case through `hegel_test_case_from_blob`.
++ */
++hegel_result_t hegel_test_case_choices(hegel_context_t *ctx,
++                                       hegel_test_case_t *tc,
++                                       hegel_owned_string_t *out_result);
++
++/*
++ Parameters:
++ `min_value` / `max_value`: Inclusive bounds. Both required.
++ `forced`: The value to record, within the bounds.
++
++ Records `forced` as an ordinary integer choice without consulting the
++ choice sequence or the RNG; the node is marked forced, so replay and
++ shrinking leave it alone, and a reproduce blob carries it. For a
++ frontend whose own code decides a value at a choice position (e.g.
++ Hypothesis's filtered `sampled_from`), so its sequence stays aligned
++ with libhegel's.
++
++ Returns `HEGEL_OK`, `HEGEL_E_STOP_TEST`, or `HEGEL_E_INVALID_ARG`.
++ */
++hegel_result_t hegel_generate_integer_forced(hegel_context_t *ctx,
++                                             hegel_test_case_t *tc,
++                                             int64_t min_value,
++                                             int64_t max_value,
++                                             int64_t forced);
++
++/*
++ Parameters:
++ `min_value` / `max_value`: Inclusive bounds. Both required.
++ `shrink_towards`: The value the choice shrinks toward, clamped into the
++   bounds (`hegel_generate_integer` shrinks toward 0).
++ `keys` / `weights`: `len` integers in `[min_value, max_value]` and the
++   probability of drawing each. Weights must be finite, non-negative and
++   sum to strictly less than 1; the remaining mass is drawn the way
++   `hegel_generate_integer` draws. The result is one ordinary integer
++   choice: the weights steer generation only, never replay or shrinking.
++
++ Returns `HEGEL_OK`, `HEGEL_E_STOP_TEST`, or `HEGEL_E_INVALID_ARG`.
++ */
++hegel_result_t hegel_generate_integer_weighted(hegel_context_t *ctx,
++                                               hegel_test_case_t *tc,
++                                               int64_t min_value,
++                                               int64_t max_value,
++                                               int64_t shrink_towards,
++                                               const int64_t *keys,
++                                               const double *weights,
++                                               size_t len,
++                                               int64_t *out_value);
++
+ /*
+  Parameters:
+  `min_value` / `max_value`: Inclusive bounds as two's-complement
+@@ -2633,6 +2693,24 @@ hegel_result_t hegel_string_generator_text(hegel_context_t *ctx,
+                                            hegel_string_t exclude_characters,
+                                            hegel_string_generator_t **out_generator);
+ 
++/*
++ Parameters:
++ `min_size` / `max_size`: Inclusive length bounds, in characters.
++ `ranges`: `ranges_len` pairs of inclusive codepoint bounds (so
++   `2 * ranges_len` `uint32_t`s), sorted, disjoint and ascending: the
++   alphabet exactly as the caller computed it. Surrogates are always
++   removed.
++
++ Returns `HEGEL_OK`, or `HEGEL_E_INVALID_ARG` for malformed ranges or
++ ranges that leave no characters while `max_size > 0`.
++ */
++hegel_result_t hegel_string_generator_text_ranges(hegel_context_t *ctx,
++                                                  uint64_t min_size,
++                                                  uint64_t max_size,
++                                                  const uint32_t *ranges,
++                                                  size_t ranges_len,
++                                                  hegel_string_generator_t **out_generator);
++
+ /*
+  Parameters:
+  `pattern`: Borrowed UTF-8 string of
+diff --git a/libhegel/src/backend.rs b/libhegel/src/backend.rs
+index 3fafb14a15243bd3b085fc3019eb54c72c7c91bf..7963f1023014a7984f77914fbb57de4220c5001c 100644
+--- a/libhegel/src/backend.rs
++++ b/libhegel/src/backend.rs
+@@ -76,6 +76,45 @@ pub trait DataSource: Send + Sync {
+         max_value: &BigInt,
+     ) -> Result<BigInt, DataSourceError>;
+ 
++    /// Draw an integer from `[min_value, max_value]` where `keys[i]` is
++    /// drawn with probability `weights[i]` and the rest of the probability
++    /// mass falls to [`DataSource::generate_integer`]'s distribution,
++    /// shrinking toward `shrink_towards`. The default ignores both; the
++    /// native engine honours them.
++    fn generate_integer_weighted(
++        &self,
++        min_value: &BigInt,
++        max_value: &BigInt,
++        _shrink_towards: &BigInt,
++        _keys: &[BigInt],
++        _weights: &[f64],
++    ) -> Result<BigInt, DataSourceError> {
++        self.generate_integer(min_value, max_value)
++    }
++
++    /// Record `forced` as an integer choice in `[min_value, max_value]`
++    /// without consulting the choice sequence or the RNG: the position is
++    /// consumed, the node is marked forced so replay and shrinking leave it
++    /// alone. The default does not support it.
++    fn generate_integer_forced(
++        &self,
++        _min_value: &BigInt,
++        _max_value: &BigInt,
++        _forced: &BigInt,
++    ) -> Result<(), DataSourceError> {
++        Err(DataSourceError::InvalidArgument(
++            "this data source does not record forced draws".into(),
++        ))
++    }
++
++    /// The choices this test case has recorded so far, as a reproduce blob
++    /// (`hegel_test_case_from_blob` replays it). The default has none.
++    fn choices_blob(&self) -> Result<String, DataSourceError> {
++        Err(DataSourceError::InvalidArgument(
++            "this data source does not expose its choices".into(),
++        ))
++    }
++
+     /// Draw a float according to `spec` (bounds, width, NaN/infinity policy,
+     /// exclusive-bound handling). Errors with `InvalidArgument` for an
+     /// invalid spec.
+diff --git a/libhegel/src/lib.rs b/libhegel/src/lib.rs
+index 49b36aa5cb96b6cbcb8a3ac43f99f827d7dcfcb8..6f13586ef135c4a4770ccba757eb805f006e2353 100644
+--- a/libhegel/src/lib.rs
++++ b/libhegel/src/lib.rs
+@@ -4910,6 +4910,138 @@ pub unsafe extern "C" fn hegel_generate_integer(
+     }
+ }
+ 
++/// Parameters:
++/// `out_result`: Receives a libhegel-allocated `{char *data; size_t len;}`
++///   holding the base64 reproduce blob of the choices this test case has
++///   recorded so far, exactly as `hegel_failure_reproduction_blob` would
++///   encode them. Release with `hegel_owned_string_free`.
++///
++/// Returns `HEGEL_OK`.
++///
++/// A frontend that generates whole values natively uses this to learn,
++/// after the fact, which choices a case made, for its own bookkeeping and
++/// for replaying the case through `hegel_test_case_from_blob`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn hegel_test_case_choices(
++    ctx: *mut HegelContext,
++    tc: *mut HegelTestCase,
++    out_result: *mut hegel_owned_string_t,
++) -> hegel_result_t {
++    clear_last_error(ctx);
++    let (tc, _guard) = match unsafe { tc_guard(ctx, "hegel_test_case_choices", tc) } {
++        Ok(t) => t,
++        Err(rc) => return rc,
++    };
++    if out_result.is_null() {
++        set_last_error(ctx, "hegel_test_case_choices: out parameter is null");
++        return HEGEL_E_INVALID_ARG;
++    }
++    match tc.stream.choices_blob() {
++        Ok(s) => unsafe { write_string_result(out_result, s) },
++        Err(e) => translate_ds_error(ctx, e),
++    }
++}
++
++/// Parameters:
++/// `min_value` / `max_value`: Inclusive bounds. Both required.
++/// `forced`: The value to record, within the bounds.
++///
++/// Records `forced` as an ordinary integer choice without consulting the
++/// choice sequence or the RNG; the node is marked forced, so replay and
++/// shrinking leave it alone, and a reproduce blob carries it. For a
++/// frontend whose own code decides a value at a choice position (e.g.
++/// Hypothesis's filtered `sampled_from`), so its sequence stays aligned
++/// with libhegel's.
++///
++/// Returns `HEGEL_OK`, `HEGEL_E_STOP_TEST`, or `HEGEL_E_INVALID_ARG`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn hegel_generate_integer_forced(
++    ctx: *mut HegelContext,
++    tc: *mut HegelTestCase,
++    min_value: i64,
++    max_value: i64,
++    forced: i64,
++) -> hegel_result_t {
++    unsafe {
++        typed_draw(
++            ctx,
++            tc,
++            "hegel_generate_integer_forced",
++            false,
++            |tc| {
++                tc.stream.generate_integer_forced(
++                    &BigInt::from(min_value),
++                    &BigInt::from(max_value),
++                    &BigInt::from(forced),
++                )
++            },
++            |()| {},
++        )
++    }
++}
++
++/// Parameters:
++/// `min_value` / `max_value`: Inclusive bounds. Both required.
++/// `shrink_towards`: The value the choice shrinks toward, clamped into the
++///   bounds (`hegel_generate_integer` shrinks toward 0).
++/// `keys` / `weights`: `len` integers in `[min_value, max_value]` and the
++///   probability of drawing each. Weights must be finite, non-negative and
++///   sum to strictly less than 1; the remaining mass is drawn the way
++///   `hegel_generate_integer` draws. The result is one ordinary integer
++///   choice: the weights steer generation only, never replay or shrinking.
++///
++/// Returns `HEGEL_OK`, `HEGEL_E_STOP_TEST`, or `HEGEL_E_INVALID_ARG`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn hegel_generate_integer_weighted(
++    ctx: *mut HegelContext,
++    tc: *mut HegelTestCase,
++    min_value: i64,
++    max_value: i64,
++    shrink_towards: i64,
++    keys: *const i64,
++    weights: *const f64,
++    len: usize,
++    out_value: *mut i64,
++) -> hegel_result_t {
++    const FN: &str = "hegel_generate_integer_weighted";
++    if len > 0 && (keys.is_null() || weights.is_null()) {
++        clear_last_error(ctx);
++        set_last_error(ctx, &format!("{FN}: keys / weights pointer is null"));
++        return HEGEL_E_INVALID_ARG;
++    }
++    let (keys, weights): (Vec<BigInt>, &[f64]) = if len == 0 {
++        (Vec::new(), &[])
++    } else {
++        // SAFETY: the caller promises `len` readable elements behind each pointer.
++        let k = unsafe { core::slice::from_raw_parts(keys, len) };
++        let w = unsafe { core::slice::from_raw_parts(weights, len) };
++        (k.iter().map(|&v| BigInt::from(v)).collect(), w)
++    };
++    unsafe {
++        typed_draw(
++            ctx,
++            tc,
++            FN,
++            out_value.is_null(),
++            |tc| {
++                let v = tc.stream.generate_integer_weighted(
++                    &BigInt::from(min_value),
++                    &BigInt::from(max_value),
++                    &BigInt::from(shrink_towards),
++                    &keys,
++                    weights,
++                )?;
++                let narrowed = i64::try_from(v).ok();
++                Ok(hegel_internal_unwrap!(
++                    narrowed,
++                    "hegel_generate_integer_weighted: drawn value does not fit the requested i64 bounds"
++                ))
++            },
++            |v| *out_value = v,
++        )
++    }
++}
++
+ /// Parameters:
+ /// `min_value` / `max_value`: Inclusive bounds as two's-complement
+ ///   little-endian signed byte buffers. Both required and must be
+@@ -5342,6 +5474,51 @@ pub unsafe extern "C" fn hegel_string_generator_text(
+     }
+ }
+ 
++/// Parameters:
++/// `min_size` / `max_size`: Inclusive length bounds, in characters.
++/// `ranges`: `ranges_len` pairs of inclusive codepoint bounds (so
++///   `2 * ranges_len` `uint32_t`s), sorted, disjoint and ascending: the
++///   alphabet exactly as the caller computed it. Surrogates are always
++///   removed.
++///
++/// Returns `HEGEL_OK`, or `HEGEL_E_INVALID_ARG` for malformed ranges or
++/// ranges that leave no characters while `max_size > 0`.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn hegel_string_generator_text_ranges(
++    ctx: *mut HegelContext,
++    min_size: u64,
++    max_size: u64,
++    ranges: *const u32,
++    ranges_len: usize,
++    out_generator: *mut *mut HegelStringGenerator,
++) -> hegel_result_t {
++    const FN: &str = "hegel_string_generator_text_ranges";
++    clear_last_error(ctx);
++    if out_generator.is_null() {
++        set_last_error(ctx, &format!("{FN}: out parameter is null"));
++        return HEGEL_E_INVALID_ARG;
++    }
++    if ranges_len > 0 && ranges.is_null() {
++        set_last_error(ctx, &format!("{FN}: ranges pointer is null"));
++        return HEGEL_E_INVALID_ARG;
++    }
++    let pairs: Vec<(u32, u32)> = if ranges_len == 0 {
++        Vec::new()
++    } else {
++        // SAFETY: the caller promises `2 * ranges_len` readable u32s.
++        let flat = unsafe { core::slice::from_raw_parts(ranges, ranges_len * 2) };
++        flat.chunks_exact(2).map(|p| (p[0], p[1])).collect()
++    };
++    match crate::native::draws::StringSpec::text_ranges(
++        &pairs,
++        size_arg(min_size),
++        size_arg(max_size),
++    ) {
++        Ok(spec) => unsafe { write_string_generator(out_generator, spec) },
++        Err(e) => translate_construct_error(ctx, e),
++    }
++}
++
+ /// Parameters:
+ /// `pattern`: Borrowed UTF-8 string of
+ ///   the pattern to match, in Python `re` syntax. Length-delimited so the
+diff --git a/libhegel/src/native/blob.rs b/libhegel/src/native/blob.rs
+index f24c01871d6d8d067c3e9027fff9991d5b4abfe5..8997428a5a59e7ae5f9d0397cd951db46b86d822 100644
+--- a/libhegel/src/native/blob.rs
++++ b/libhegel/src/native/blob.rs
+@@ -96,6 +96,17 @@ const MAX_DECOMPRESSED_LEN: usize = 64 << 20;
+ /// for a sequence [`serialize_choices`] rejects (clone values nested deeper
+ /// than [`MAX_CLONE_DEPTH`](crate::native::core::MAX_CLONE_DEPTH)), which no
+ /// blob could represent.
++/// Encode a live test case's recorded nodes as a raw (uncompressed) blob of
++/// their values, in the same format as [`encode_failure`]: what a frontend
++/// needs to know, mid-run, which choices a case has made so far.
++pub fn encode_nodes(nodes: &[crate::native::core::ChoiceNode]) -> Option<String> {
++    let raw = crate::native::database::serialize_nodes(nodes)?;
++    let mut payload = Vec::with_capacity(raw.len() + 1);
++    payload.push(PREFIX_RAW);
++    payload.extend_from_slice(&raw);
++    Some(base64_encode(&payload))
++}
++
+ pub fn encode_failure(choices: &[ChoiceValue]) -> Option<String> {
+     let raw = serialize_choices(choices)?;
+     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, ZLIB_LEVEL);
+diff --git a/libhegel/src/native/core/state.rs b/libhegel/src/native/core/state.rs
+index f0cef47dbdc27edfef343d0836adf39f3b9e3500..a8597e52d1358cb95a122bab6efb9d64bb607ae9 100644
+--- a/libhegel/src/native/core/state.rs
++++ b/libhegel/src/native/core/state.rs
+@@ -2753,6 +2753,35 @@ impl NativeTestCase {
+         ))
+     }
+ 
++    /// Draw an integer in `[min_value, max_value]`, taking `keys[i]` with
++    /// probability `weights[i]` and otherwise the ordinary shaped sample
++    /// over the range (see [`Self::draw_integer`]), shrinking toward
++    /// `shrink_towards`. Recorded as a plain integer choice: replay and
++    /// shrinking never consult the weights.
++    pub fn draw_integer_weighted(
++        &mut self,
++        min_value: BigInt,
++        max_value: BigInt,
++        shrink_towards: BigInt,
++        keys: &[BigInt],
++        weights: &[f64],
++    ) -> Result<BigInt, EngineError> {
++        hegel_internal_assert!(
++            min_value <= max_value,
++            "Invalid range [{min_value:?}, {max_value:?}]"
++        );
++        let kind = IntegerChoice::new(min_value, max_value, shrink_towards);
++        let params = self.generation_parameters().integer;
++        let total: f64 = weights.iter().sum();
++        self.draw_integer_from(kind, |kind, rng| {
++            if !keys.is_empty() && rng.random::<f64>() < total {
++                Ok(keys[weighted_index_sample(weights, rng)].clone())
++            } else {
++                biased_integer_sample(kind, rng, params)
++            }
++        })
++    }
++
+     /// [`Self::draw_integer`] for a range within `i64`, which nearly every
+     /// draw the engine's own generators make is: the same choice, the same
+     /// distribution and the same recorded node, but the bounds and the value
+diff --git a/libhegel/src/native/data_source.rs b/libhegel/src/native/data_source.rs
+index 9c1f38580e864971d5697d08ef1288fafef8564d..cdc8c7895547156ee63f26c086890a0dfda3d7f9 100644
+--- a/libhegel/src/native/data_source.rs
++++ b/libhegel/src/native/data_source.rs
+@@ -175,6 +175,43 @@ impl DataSource for NativeDataSource {
+         self.with_ntc(|ntc| draws::generate_integer(ntc, min_value, max_value))
+     }
+ 
++    fn generate_integer_weighted(
++        &self,
++        min_value: &BigInt,
++        max_value: &BigInt,
++        shrink_towards: &BigInt,
++        keys: &[BigInt],
++        weights: &[f64],
++    ) -> Result<BigInt, DataSourceError> {
++        self.with_ntc(|ntc| {
++            draws::generate_integer_weighted(
++                ntc,
++                min_value,
++                max_value,
++                shrink_towards,
++                keys,
++                weights,
++            )
++        })
++    }
++
++    fn generate_integer_forced(
++        &self,
++        min_value: &BigInt,
++        max_value: &BigInt,
++        forced: &BigInt,
++    ) -> Result<(), DataSourceError> {
++        self.with_ntc(|ntc| draws::generate_integer_forced(ntc, min_value, max_value, forced))
++    }
++
++    fn choices_blob(&self) -> Result<String, DataSourceError> {
++        self.with_ntc(|ntc| {
++            crate::native::blob::encode_nodes(&ntc.nodes).ok_or_else(|| {
++                EngineError::InvalidArgument("choices nest too deeply to encode".into())
++            })
++        })
++    }
++
+     fn generate_float(
+         &self,
+         spec: &crate::native::draws::FloatSpec,
+diff --git a/libhegel/src/native/draws/mod.rs b/libhegel/src/native/draws/mod.rs
+index 7b37bf98b0c1165df3d6c6d2d756220c06759fa3..3036f3d00022e70b1505769d2c8e8016dbe0ba19 100644
+--- a/libhegel/src/native/draws/mod.rs
++++ b/libhegel/src/native/draws/mod.rs
+@@ -90,11 +90,10 @@ pub fn generate_float(ntc: &mut NativeTestCase, spec: &FloatSpec) -> Result<f64,
+             "float bounds must not be NaN".to_string(),
+         ));
+     }
+-    if spec.allow_nan && (spec.min_value.is_finite() || spec.max_value.is_finite()) {
+-        return Err(EngineError::InvalidArgument(
+-            "Cannot have allow_nan=true with min_value or max_value".to_string(),
+-        ));
+-    }
++    // `allow_nan` is accepted alongside finite bounds: NaN is outside every
++    // range, so a bounded draw that allows it produces NaN with the usual
++    // NaN probability and in-range values otherwise (Hypothesis's rule;
++    // its `floats(0, 1, allow_nan=True)` is exactly this).
+     if spec.allow_infinity && spec.min_value.is_finite() && spec.max_value.is_finite() {
+         return Err(EngineError::InvalidArgument(
+             "Cannot have allow_infinity=true with both min_value and max_value".to_string(),
+@@ -199,6 +198,85 @@ pub fn generate_integer(
+     })
+ }
+ 
++/// Record `forced` as an integer choice in `[min_value, max_value]`,
++/// validating that it lies within the bounds. The choice position is
++/// consumed and the node marked forced; neither the replay prefix nor the
++/// RNG is consulted (a frontend's own forced draws, e.g. Hypothesis's
++/// filtered `sampled_from`, so its choice sequence stays aligned).
++pub fn generate_integer_forced(
++    ntc: &mut NativeTestCase,
++    min_value: &BigInt,
++    max_value: &BigInt,
++    forced: &BigInt,
++) -> Result<(), EngineError> {
++    if min_value > max_value {
++        return Err(EngineError::InvalidArgument(format!(
++            "generate_integer_forced requires min_value <= max_value, \
++             got [{min_value}, {max_value}]"
++        )));
++    }
++    if forced < min_value || forced > max_value {
++        return Err(EngineError::InvalidArgument(format!(
++            "generate_integer_forced: forced value {forced} outside [{min_value}, {max_value}]"
++        )));
++    }
++    spanned(ntc, LABEL_INTEGER, |ntc| {
++        ntc.draw_integer_forced(min_value.clone(), max_value.clone(), forced.clone())
++    })
++}
++
++/// Draw an integer in `[min_value, max_value]` where each `keys[i]` is
++/// drawn with probability `weights[i]` and the remaining mass
++/// (`1 - sum(weights)`, which must be positive) falls to the ordinary
++/// shaped draw over the whole range, shrinking toward `shrink_towards`
++/// (clamped into the range). The result is one integer choice, shrunk and
++/// replayed like any other: the weights only steer fresh generation. Port
++/// of HypothesisProvider's `weights` and `shrink_towards` handling.
++pub fn generate_integer_weighted(
++    ntc: &mut NativeTestCase,
++    min_value: &BigInt,
++    max_value: &BigInt,
++    shrink_towards: &BigInt,
++    keys: &[BigInt],
++    weights: &[f64],
++) -> Result<BigInt, EngineError> {
++    if min_value > max_value {
++        return Err(EngineError::InvalidArgument(format!(
++            "generate_integer_weighted requires min_value <= max_value, \
++             got [{min_value}, {max_value}]"
++        )));
++    }
++    if keys.len() != weights.len() {
++        return Err(EngineError::InvalidArgument(format!(
++            "generate_integer_weighted: {} keys but {} weights",
++            keys.len(),
++            weights.len()
++        )));
++    }
++    let total: f64 = weights.iter().sum();
++    if weights.iter().any(|w| !(w.is_finite() && *w >= 0.0)) || total.is_nan() || total >= 1.0 {
++        return Err(EngineError::InvalidArgument(
++            "generate_integer_weighted: weights must be finite, non-negative and sum to \
++             strictly less than 1"
++                .to_string(),
++        ));
++    }
++    if let Some(k) = keys.iter().find(|k| *k < min_value || *k > max_value) {
++        return Err(EngineError::InvalidArgument(format!(
++            "generate_integer_weighted: key {k} outside [{min_value}, {max_value}]"
++        )));
++    }
++    spanned(ntc, LABEL_INTEGER, |ntc| {
++        ntc.draw_integer_weighted(
++            min_value.clone(),
++            max_value.clone(),
++            shrink_towards.clone(),
++            keys,
++            weights,
++        )
++    })
++}
++
+ /// Draw an integer identifier unique within the test case's family,
+ /// recorded by value (see [`NativeTestCase::draw_fresh_id`]).
+ pub(crate) fn fresh_id(ntc: &mut NativeTestCase) -> Result<i64, EngineError> {
+@@ -316,6 +394,45 @@ impl StringSpec {
+         })
+     }
+ 
++    /// A text generator over an explicit, sorted, disjoint list of
++    /// inclusive codepoint ranges — the alphabet exactly as a frontend
++    /// computed it (Hypothesis's `IntervalSet`), with no codec, category or
++    /// include / exclude vocabulary in between. Surrogates are removed, as
++    /// for [`StringSpec::text`]. Errors when the ranges are malformed or,
++    /// unless `max_size == 0`, leave no characters.
++    pub fn text_ranges(
++        ranges: &[(u32, u32)],
++        min_size: usize,
++        max_size: usize,
++    ) -> Result<StringSpec, EngineError> {
++        if min_size > max_size {
++            return Err(EngineError::InvalidArgument(format!(
++                "text_ranges requires min_size <= max_size, got [{min_size}, {max_size}]"
++            )));
++        }
++        let mut last_end: Option<u32> = None;
++        for &(lo, hi) in ranges {
++            if lo > hi || hi > 0x10FFFF || last_end.is_some_and(|e| lo <= e) {
++                return Err(EngineError::InvalidArgument(format!(
++                    "text_ranges: ranges must be sorted, disjoint, ascending codepoint \
++                     pairs at most 0x10FFFF, got ({lo}, {hi})"
++                )));
++            }
++            last_end = Some(hi);
++        }
++        let intervals = text::ranges_minus_surrogates(ranges)?;
++        if intervals.is_empty() && max_size > 0 {
++            return Err(EngineError::InvalidArgument(
++                "InvalidArgument: No valid characters in the specified ranges.".to_string(),
++            ));
++        }
++        Ok(StringSpec::Text {
++            intervals: Arc::new(intervals),
++            min_size,
++            max_size,
++        })
++    }
++
+     /// A regex draw: strings matching `pattern`, whose categories, word
+     /// boundaries and case folding follow the Unicode tables of
+     /// `unicode_version`. `alphabet`, when given, must be a text spec; its
+diff --git a/libhegel/src/native/draws/text.rs b/libhegel/src/native/draws/text.rs
+index f2f1f942146c7e7b2e6320a564e722dfdc0432e5..9c2105c2e31f2acefd12d2ddd64bb3073a9562e9 100644
+--- a/libhegel/src/native/draws/text.rs
++++ b/libhegel/src/native/draws/text.rs
+@@ -193,6 +193,27 @@ fn compute_intervals(alphabet: &TextAlphabet) -> Result<IntervalSet, EngineError
+     Ok(intervals)
+ }
+ 
++/// Build an [`IntervalSet`] from sorted, disjoint inclusive ranges with the
++/// surrogate block `U+D800..=U+DFFF` cut out of any range that covers it.
++pub(crate) fn ranges_minus_surrogates(ranges: &[(u32, u32)]) -> Result<IntervalSet, InternalError> {
++    const SURR_LO: u32 = 0xD800;
++    const SURR_HI: u32 = 0xDFFF;
++    let mut out = Vec::with_capacity(ranges.len() + 1);
++    for &(lo, hi) in ranges {
++        if hi < SURR_LO || lo > SURR_HI {
++            out.push((lo, hi));
++            continue;
++        }
++        if lo < SURR_LO {
++            out.push((lo, SURR_LO - 1));
++        }
++        if hi > SURR_HI {
++            out.push((SURR_HI + 1, hi));
++        }
++    }
++    IntervalSet::new(out)
++}
++
+ /// Build an [`IntervalSet`] containing `[min, max]` with the surrogate block
+ /// `[0xD800, 0xDFFF]` removed.
+ fn range_minus_surrogates(min: u32, max: u32) -> Result<IntervalSet, InternalError> {
+diff --git a/libhegel/tests/c_abi_generate.rs b/libhegel/tests/c_abi_generate.rs
+index 7ceac4741ad591630f072b4e0eea96e7fee0e9c0..ce0d70e0807b86d39700c093c5b12438357b7951 100644
+--- a/libhegel/tests/c_abi_generate.rs
++++ b/libhegel/tests/c_abi_generate.rs
+@@ -496,23 +496,21 @@ fn float_draws_respect_spec_and_validate_arguments() {
+                 HEGEL_E_INVALID_ARG
+             );
+             assert!(last_error(ctx).contains("NaN"));
+-            assert_eq!(
+-                hegel_generate_float(
+-                    ctx,
+-                    tc,
+-                    64,
+-                    0.0,
+-                    1.0,
+-                    true,
+-                    false,
+-                    false,
+-                    false,
+-                    f64::from_bits(1),
+-                    &mut out,
+-                ),
+-                HEGEL_E_INVALID_ARG
+-            );
+-            assert!(last_error(ctx).contains("allow_nan=true"));
++            // NaN alongside finite bounds: NaN or an in-range value
++            ok(hegel_generate_float(
++                ctx,
++                tc,
++                64,
++                0.0,
++                1.0,
++                true,
++                false,
++                false,
++                false,
++                f64::from_bits(1),
++                &mut out,
++            ));
++            assert!(out.is_nan() || (0.0..=1.0).contains(&out), "{out}");
+             assert_eq!(
+                 hegel_generate_float(
+                     ctx,

@@ -1,0 +1,5 @@
+hypothesis/pyproject.toml
+hypothesis/src/hypothesis/core.py
+hypothesis/src/hypothesis/internal/conjecture/data.py
+hypothesis/src/hypothesis/internal/conjecture/providers.py
+hypothesis/tests/quality/test_discovery_ability.py
