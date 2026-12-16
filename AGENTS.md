@@ -20,8 +20,12 @@ and the commands. This file is the short list of things that go wrong.
 ## Building and measuring
 
 - Release builds only (`just build`). Never time a debug build.
-- Timings: idle machine, several repeats, never while a suite is running.
-- Compare arms on the same machine and the same pins only.
+- Timings of record come from GitHub CI, never from a local machine, which
+  shares its host with other work. A local timing may guide a diagnosis
+  (where the time goes, an order of magnitude); it is not quoted as a result.
+- A timing compares arms that ran in the same job, on the same runner and
+  the same pins, as a ratio over several repeats. Arms that ran in different
+  jobs ran on different machines: their durations are not comparable.
 - Without a per-test timeout a hung test hangs the suite; the harness sets
   one. Keep it.
 - After any change to the tape or the pins: `just check`, `just build`, the

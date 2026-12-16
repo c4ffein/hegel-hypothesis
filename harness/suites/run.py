@@ -26,6 +26,10 @@ Written to <out>/<arm>/<suite>/, where <out> is --out or results/<run-id>:
 With --runs K the last two are per run, under run-1/ ... run-K/, each with its
 own outcomes.json; the top-level outcomes.json is the merged table.
 
+Every run starts by deleting .hypothesis/ in the tree's hypothesis directory
+(Hypothesis's example database and caches), so that no run replays what an
+earlier one found. control and hegel share a tree: do not run them at once.
+
 Exit status: 0 the run is complete (failing tests are data, not an error);
 2 nothing was run (bad arguments, missing or wrong environment); 3 the run is
 incomplete (the wall-clock limit was hit, or pytest stopped early: the files
@@ -38,6 +42,7 @@ import hashlib
 import json
 import os
 import platform
+import resource
 import shlex
 import shutil
 import signal
@@ -52,6 +57,8 @@ import suitelib  # noqa: E402
 from suitelib import ARMS, ENGINE_VAR, PLUGIN_DIR, PLUGIN_NAME, REPO, HarnessError  # noqa: E402
 
 NAMED_SUITES = ("cover", "quality", "conjecture", "hegel")
+# Hypothesis's storage directory, relative to where pytest runs.
+STORAGE_DIR = ".hypothesis"
 HEGEL_GLOB = "tests/conjecture/test_hegel_*.py"
 
 # How long after pytest-timeout should have fired the watchdog steps in.
@@ -402,6 +409,8 @@ def check_environment(arm, facts, tree_dir, workers):
 def child_environment(arm, venv_dir):
     env = dict(os.environ)
     env.pop(ENGINE_VAR, None)
+    # Else the example database is outside the tree, where run_once cannot empty it.
+    env.pop("HYPOTHESIS_STORAGE_DIRECTORY", None)
     if ARMS[arm]["engine"]:
         env[ENGINE_VAR] = ARMS[arm]["engine"]
     # As if the venv were activated: tests that start `python` by name get this one.
@@ -527,6 +536,12 @@ def kill_group(pgid, sig):
         pass
 
 
+def no_core_files():
+    # A test that dies on a signal would otherwise leave core.<pid> in the
+    # build tree, where derive.sh and capture.sh take it for an edit.
+    resource.setrlimit(resource.RLIMIT_CORE, (0, resource.getrlimit(resource.RLIMIT_CORE)[1]))
+
+
 def run_once(cmd, cwd, env, workdir, per_test, kill_after, total_limit):
     """Run pytest once. Writes workdir/pytest.log and workdir/events/; returns
     how it ended. Never raises for anything pytest or the tests do."""
@@ -535,6 +550,11 @@ def run_once(cmd, cwd, env, workdir, per_test, kill_after, total_limit):
     events_dir.mkdir(parents=True)
     env = dict(env)
     env["SUITE_OUTCOMES_DIR"] = str(events_dir)
+    # The example database is .hypothesis/ in the working directory, which is
+    # the build tree: left there, a failure found once is replayed by every
+    # later run, and --runs K is not K independent runs. Pointing Hypothesis
+    # somewhere else instead would fail the tests that check the default.
+    shutil.rmtree(str(Path(cwd) / STORAGE_DIR), ignore_errors=True)
     log_path = workdir / "pytest.log"
     watchdog = Watchdog(events_dir, kill_after)
     started = utc_now()
@@ -552,6 +572,7 @@ def run_once(cmd, cwd, env, workdir, per_test, kill_after, total_limit):
             stdout=logf,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            preexec_fn=no_core_files,
         )
         next_progress = PROGRESS_EVERY
         try:
@@ -675,6 +696,13 @@ def main(argv=None):
     env = child_environment(args.arm, venv_dir)
     cmd = [str(python), "-m", "pytest"] + selection
     cmd += ["-p", PLUGIN_NAME, "-p", "no:cacheprovider", "--continue-on-collection-errors"]
+    if spec["venv"] == "hegel":
+        # hegeltest registers a pytest plugin of its own, which imports the
+        # whole hegel package into every session, flag or no flag. Hypothesis
+        # then mines constants from those modules (a development install is
+        # "local" code to it), and derandomized tests generate other values
+        # than in the pristine arm: the control would not be a control.
+        cmd += ["-p", "no:hegel"]
     if args.workers > 0:
         cmd += ["-n", str(args.workers), "--max-worker-restart", str(args.max_worker_restarts)]
     timeout_args = []

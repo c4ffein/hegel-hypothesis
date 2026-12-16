@@ -45,6 +45,8 @@ derive_one() {
       echo "       run scripts/capture.sh $tree first, or pass --force to discard them." >&2
       return 1
     fi
+    # Here too: a derive that failed at its checkout leaves a clone behind.
+    no_lfs "$dest"
     # HEAD too: a pin sits on the submodule's detached HEAD, which a plain
     # fetch of its branches does not bring along.
     git -C "$dest" fetch -q origin
@@ -54,6 +56,7 @@ derive_one() {
   else
     mkdir -p "$ROOT/build"
     git clone -q --no-checkout "$ROOT/upstream/$upstream" "$dest"
+    no_lfs "$dest"
   fi
   git -C "$dest" checkout -q --detach "$pin"
 

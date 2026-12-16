@@ -124,6 +124,7 @@ mkdir -p "$TMPROOT"
 # (init.defaultBranch only silences the hint git prints when it clones a
 # repository whose HEAD is detached, as a submodule's is.)
 git -c init.defaultBranch=scratch clone -q --no-checkout "$SUB" "$WORK"
+no_lfs "$WORK"
 
 REF_LABEL="$REF"
 if [ -z "$REF" ]; then

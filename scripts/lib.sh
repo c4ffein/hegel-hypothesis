@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Shared by derive.sh and capture.sh. Source it; do not run it.
+# Shared by the scripts in this directory. Source it; do not run it.
 
 # Which submodule under upstream/ a build tree is cut from.
 tree_upstream() {
@@ -18,6 +18,18 @@ tree_tape() {
     hegel) echo hegel ;;
     *) return 1 ;;
   esac
+}
+
+# Both upstreams keep some files in Git LFS (website images, libraries built
+# for other frontends). Where git-lfs is installed, checking them out of a
+# clone of a submodule tries to download them from that clone's origin, the
+# submodule, which does not have them, and the checkout fails. Nothing here
+# uses those files: in this clone they stay the pointer files that git holds.
+# Call it after the clone and before anything that writes the working tree.
+no_lfs() {
+  git -C "$1" config filter.lfs.smudge ""
+  git -C "$1" config filter.lfs.process ""
+  git -C "$1" config filter.lfs.required false
 }
 
 # A fingerprint of everything in a build tree that differs from its pinned
