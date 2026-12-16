@@ -1,6 +1,6 @@
 [submodule "upstream/hypothesis"]
-        path = upstream/hypothesis
-        url = https://github.com/HypothesisWorks/hypothesis.git
+	path = upstream/hypothesis
+	url = https://github.com/HypothesisWorks/hypothesis.git
 [submodule "upstream/hegel"]
-        path = upstream/hegel
-        url = https://github.com/hegeldev/hegel.git
+	path = upstream/hegel
+	url = https://github.com/hegeldev/hegel.git
